@@ -39,10 +39,7 @@ services:
     container_name: spark-master
     hostname: spark-master
     command: >
-      bash -c "
-      /opt/spark/sbin/start-master.sh &&
-      tail -f /opt/spark/logs/spark--org.apache.spark.deploy.master*.out
-      "
+      bash -c " /opt/spark/sbin/start-master.sh && tail -f /opt/spark/logs/spark--org.apache.spark.deploy.master*.out "
     ports:
       - "8080:8080"
       - "7077:7077"
@@ -59,10 +56,7 @@ services:
     container_name: spark-worker
     hostname: spark-worker
     command: >
-      bash -c "
-      /opt/spark/sbin/start-worker.sh spark://spark-master:7077 --cores 1 --memory 1g &&
-      tail -f /opt/spark/logs/spark--org.apache.spark.deploy.worker*.out
-      "
+      bash -c " /opt/spark/sbin/start-worker.sh spark://spark-master:7077 --cores 1 --memory 1g && tail -f /opt/spark/logs/spark--org.apache.spark.deploy.worker*.out "
     ports:
       - "8081:8081"
       - "4040:4040"
@@ -107,31 +101,17 @@ services:
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+  # =========================
+  # APACHE SUPERSET  (removed)
+  # =========================
+  # This service referenced a Dockerfile.superset that doesn't exist in the
+  # repo, so `docker-compose up` failed on this build step. Nothing else
+  # depends on Superset. Re-add it once Dockerfile.superset actually exists,
+  # or wire it up as a real BI layer on top of the Gold tables.
 
   # =========================
-  # APACHE SUPERSET
+  # POSTGRES DASHBOARD  (removed)
   # =========================
-  superset:
-    build:
-      context: .
-      dockerfile: Dockerfile.superset
-    container_name: superset
-    ports:
-      - "8088:8088"
-    environment:
-      SUPERSET_SECRET_KEY: trafficanalytics
-    volumes:
-      - ./superset_home:/app/superset_home
-
-  # =========================
-  # POSTGRES DASHBOARD
-  # =========================
-  postgres-dashboard:
-    image: postgres:13
-    container_name: postgres-dashboard
-    environment:
-      POSTGRES_DB: trafficdb
-      POSTGRES_USER: traffic
-      POSTGRES_PASSWORD: traffic
-    ports:
-      - "5436:5432"
+  # Never actually used — dashboard.py reads CSVs off disk, not this DB.
+  # If you want the dashboard backed by Postgres instead of file globs,
+  # re-add this and point dashboard.py's loader at it with psycopg2/SQLAlchemy.

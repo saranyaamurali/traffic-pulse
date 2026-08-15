@@ -58,19 +58,23 @@ queries = {
 
     "avg_speed_by_road": """
         SELECT
-            road_id,
-            ROUND(AVG(speed_int), 2) AS avg_speed
-        FROM fact_traffic
-        GROUP BY road_id
+            f.road_id,
+            d.road_name,
+            ROUND(AVG(f.speed_int), 2) AS avg_speed
+        FROM fact_traffic f
+        JOIN dim_road d ON f.road_id = d.road_id
+        GROUP BY f.road_id, d.road_name
         ORDER BY avg_speed DESC
     """,
 
     "most_congested_zones": """
         SELECT
-            city_zone,
-            ROUND(AVG(congestion_level), 2) AS avg_congestion
-        FROM fact_traffic
-        GROUP BY city_zone
+            f.city_zone,
+            z.zone_name,
+            ROUND(AVG(f.congestion_level), 2) AS avg_congestion
+        FROM fact_traffic f
+        JOIN dim_zone z ON f.city_zone = z.city_zone
+        GROUP BY f.city_zone, z.zone_name
         ORDER BY avg_congestion DESC
     """,
 
@@ -89,6 +93,7 @@ queries = {
             COUNT(*) AS traffic_count
         FROM fact_traffic
         GROUP BY peak_flag
+        ORDER BY peak_flag
     """,
 
     "traffic_distribution_by_weather": """
@@ -191,6 +196,78 @@ queries = {
         ON f.city_zone = z.city_zone
         GROUP BY z.zone_type
         ORDER BY traffic_volume DESC
+    """,
+
+    "congestion_trend_by_hour": """
+        WITH hourly AS (
+            SELECT
+                hour,
+                ROUND(AVG(congestion_level), 2) AS avg_congestion,
+                COUNT(*) AS traffic_volume
+            FROM fact_traffic
+            GROUP BY hour
+        )
+        SELECT
+            hour,
+            avg_congestion,
+            traffic_volume,
+            ROUND(
+                AVG(avg_congestion) OVER (
+                    ORDER BY hour
+                    ROWS BETWEEN 2 PRECEDING AND CURRENT ROW
+                ), 2
+            ) AS rolling_3hr_avg_congestion
+        FROM hourly
+        ORDER BY hour
+    """,
+
+    "mode_share_by_zone": """
+        SELECT
+            f.city_zone,
+            z.zone_name,
+            f.vehicle_type,
+            COUNT(*) AS vehicle_count
+        FROM fact_traffic f
+        JOIN dim_zone z ON f.city_zone = z.city_zone
+        GROUP BY f.city_zone, z.zone_name, f.vehicle_type
+        ORDER BY f.city_zone, vehicle_count DESC
+    """,
+
+    "directional_flow_by_hour": """
+        SELECT
+            hour,
+            direction,
+            COUNT(*) AS traffic_count
+        FROM fact_traffic
+        GROUP BY hour, direction
+        ORDER BY hour, direction
+    """,
+
+    "incident_summary": """
+        SELECT
+            f.city_zone,
+            z.zone_name,
+            f.incident_flag,
+            COUNT(*) AS incident_count,
+            ROUND(AVG(f.congestion_level), 2) AS avg_congestion_during
+        FROM fact_traffic f
+        JOIN dim_zone z ON f.city_zone = z.city_zone
+        WHERE f.has_incident = 1
+        GROUP BY f.city_zone, z.zone_name, f.incident_flag
+        ORDER BY incident_count DESC
+    """,
+
+    "zone_geo_snapshot": """
+        SELECT
+            f.city_zone,
+            z.zone_name,
+            z.zone_lat,
+            z.zone_lon,
+            ROUND(AVG(f.congestion_level), 2) AS avg_congestion,
+            COUNT(*) AS traffic_volume
+        FROM fact_traffic f
+        JOIN dim_zone z ON f.city_zone = z.city_zone
+        GROUP BY f.city_zone, z.zone_name, z.zone_lat, z.zone_lon
     """
 }
 

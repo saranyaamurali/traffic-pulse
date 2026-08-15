@@ -1,0 +1,5 @@
+pytest==8.3.3
+pyspark==3.5.1
+Faker==24.4.0
+pytz==2024.1
+kafka-python==2.0.2

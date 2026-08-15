@@ -42,11 +42,16 @@ json_stream = raw_stream.selectExpr(
 
 traffic_schema = StructType([
     StructField("vehicle_id", StringType()),
+    StructField("vehicle_type", StringType()),
     StructField("road_id", StringType()),
     StructField("city_zone", StringType()),
+    StructField("direction", StringType()),
     StructField("speed", StringType()),
     StructField("congestion_level", IntegerType()),
     StructField("weather", StringType()),
+    StructField("incident_flag", StringType()),
+    StructField("lat", DoubleType()),
+    StructField("lon", DoubleType()),
     StructField("event_time", StringType())
 ])
 

@@ -19,8 +19,7 @@ The project uses Docker containers orchestrated by docker-compose.yml:
 - **Apache Spark Master**: Port 7077/8080 - Cluster manager and driver
 - **Apache Spark Worker**: 1 core, 1GB memory - Executor node
 - **Apache Kafka**: Port 9092 (internal), 29092 (external) - Message broker
-- **Kafka UI**: Port 8081 - Web UI for Kafka monitoring
-- **PostgreSQL (Dashboard)**: Port 5436 - Dashboard data store
+- **Kafka UI**: Port 8090 - Web UI for Kafka monitoring
 
 Start all services:
 ```bash
@@ -31,16 +30,25 @@ docker-compose up -d
 
 #### 1. Traffic Producer (producer/traffic_dirty_producer.py)
 
-Generates synthetic traffic events and publishes to Kafka. Produces 70% clean events and 30% corrupted events to simulate real-world data quality issues.
+Generates synthetic Chennai traffic events and publishes to Kafka. Produces 70% clean events and 30% corrupted events to simulate real-world data quality issues.
+
+**Reference data (producer/reference_data.py):** 8 real Chennai roads (OMR, ECR, Anna Salai, GST Road, Mount Road, Velachery Main Road, Porur Link Road, Poonamallee High Road) with real per-road speed limits, and 8 real zones (T Nagar, Velachery, Guindy, Adyar, Anna Nagar, Tambaram, Porur, Perungudi) with lat/lon centroids.
 
 **Features:**
-- Generates 100-150 events per batch every 5 seconds
-- Clean events: Valid vehicle_id, road_id, city_zone, speed (20-100 km/h), congestion_level (1-5), weather, timestamp
-- Dirty events: 9 types of corruption (null values, negative speeds, extreme speeds, duplicates, late timestamps, future timestamps, wrong data types, schema drift, malformed JSON)
+- Speed and congestion follow a diurnal pattern (AM/PM commute peaks, quiet overnight) instead of independent random draws, so charts that trend by hour show a real pattern
+- Direction (inbound/outbound) is weighted by time of day — AM peak is inbound-heavy, PM peak is outbound-heavy
+- Incident likelihood (accident/roadwork/waterlogging) is weather-correlated — waterlogging is far more likely during RAIN/STORM
+- Clean events include: vehicle_id, vehicle_type (car/bike/auto/bus/truck), road_id, city_zone, direction, speed (derived from the road's real speed limit minus congestion drag), congestion_level (1-5), weather, incident_flag, lat/lon, timestamp
+- Dirty events: 9 weighted types of corruption (null values, negative speeds, extreme speeds, duplicates, late timestamps, future timestamps, wrong data types, schema drift, malformed JSON) — weighted so common failure modes (sensor dropout) are more frequent than rare ones (fully corrupted payload)
+- **Backfill mode**: set `BACKFILL_HOURS=24` to seed a full day of historical events spread across 24 hours before switching to the live loop, so a fresh demo run has a complete diurnal pattern to show immediately
 
 **Run:**
 ```bash
+# Live only
 python producer/traffic_dirty_producer.py
+
+# Seed 24h of history first, then go live
+BACKFILL_HOURS=24 python producer/traffic_dirty_producer.py
 ```
 
 #### 2. Bronze Layer (apps/traffic_bronze.py)
@@ -72,22 +80,32 @@ Transforms and validates Bronze data. Applies data quality checks, deduplication
 **Features:**
 - Casts speed to integer with fallback for invalid values
 - Validates timestamps (event_time in reasonable range)
-- Deduplicates based on vehicle_id within 15-minute watermark
+- Deduplicates on (vehicle_id, event_ts) via batch dropDuplicates + anti-join against existing Silver rows (see fix notes)
 - Flags speed violations
 - Adds peak hour flag
 - Creates speed bands (slow/medium/fast)
 
-**Status:** NOT IMPLEMENTED AS BATCH - Currently designed for streaming but has issues with state management. Recommended: Convert to batch ETL with 30-second loop.
+**Status:** FIXED - Converted to batch ETL (see fix notes below). Runs on a 30-second poll loop, anti-joins against existing Silver rows so re-running doesn't duplicate data.
 
 **Expected output:** warehouse/traffic_silver (Delta format)
+
+**Run:**
+```bash
+docker exec spark-master /opt/spark/bin/spark-submit \
+  --master spark://spark-master:7077 \
+  --conf spark.jars.ivy=/tmp/.ivy \
+  --packages io.delta:delta-spark_2.12:3.2.0 \
+  /opt/spark-apps/traffic_silver.py
+```
 
 #### 4. Gold Layer (apps/traffic_gold.py)
 
 Creates dimension and fact tables from Silver data for BI and reporting.
 
 **Creates:**
-- dim_zone: Zone reference data
-- fact_traffic: Traffic events fact table
+- dim_zone: Zone reference data (real zone names, types, lat/lon, derived traffic_risk)
+- dim_road: Road reference data (real road names, types, real per-road speed limits)
+- fact_traffic: Traffic events fact table (vehicle_type, direction, incident_flag, lat/lon included)
 
 **Status:** BLOCKED - Requires Silver layer to produce _delta_log successfully
 
@@ -104,11 +122,15 @@ docker exec spark-master /opt/spark/bin/spark-submit \
 
 Executes SQL queries on Gold layer tables and exports results as CSV files.
 
-**Exports 15 analytics datasets:**
+**Exports 20 analytics datasets:**
 - avg_speed_by_road
 - avg_speed_by_weather
+- congestion_trend_by_hour
+- directional_flow_by_hour
 - high_risk_zone_analysis
 - hourly_traffic_analysis
+- incident_summary
+- mode_share_by_zone
 - most_congested_zones
 - peak_hour_traffic
 - road_type_analysis
@@ -120,6 +142,7 @@ Executes SQL queries on Gold layer tables and exports results as CSV files.
 - vehicle_count_by_zone
 - weather_vs_congestion
 - zone_category_analysis
+- zone_geo_snapshot
 
 **Output location:** warehouse/analytics_exports/
 
@@ -141,10 +164,10 @@ docker exec spark-master /opt/spark/bin/spark-submit \
 Interactive web-based traffic analytics dashboard built with Dash and Plotly.
 
 **Features:**
-- Auto-loads all 15 CSV analytics exports from warehouse/analytics_exports/
+- Auto-loads all 20 CSV analytics exports from warehouse/analytics_exports/
 - Dark modern theme with professional styling
-- 4 KPI cards displaying key metrics
-- 5 interactive Plotly charts with hover details
+- 6 KPI cards displaying key metrics
+- 9 interactive Plotly charts with hover details, including a live congestion map (no Mapbox token required — uses OpenStreetMap tiles)
 - 10-second auto-refresh interval
 - Responsive grid layout
 - Real-time data updates
@@ -152,15 +175,21 @@ Interactive web-based traffic analytics dashboard built with Dash and Plotly.
 **KPI Metrics:**
 1. Total Vehicles Processed
 2. Average Speed (all roads)
-3. High Congestion Zones Count
+3. High Congestion Zones Count (zones at/above a 4.0 avg congestion threshold)
 4. Speed Violations Count
+5. Active Incidents (accidents/roadwork/waterlogging)
+6. Top Vehicle Mode by share (car/bike/auto/bus/truck)
 
 **Charts:**
-1. Average Speed by Road (Top 10)
-2. Most Congested Zones
+1. Average Speed by Road (Top 10, real road names)
+2. Most Congested Zones (real zone names)
 3. Traffic Impact by Weather Conditions
 4. Peak Hour Traffic Distribution
 5. High Risk Zone Analysis
+6. Congestion Trend by Hour (with 3-Hour Rolling Average)
+7. Directional Traffic Flow by Hour (inbound vs outbound)
+8. Vehicle Mode Share by Zone (stacked bar)
+9. Live Zone Congestion Map (OpenStreetMap, sized/colored by volume & congestion)
 
 **Dependencies:** Dash 2.14.2, Plotly 5.18.0, Pandas 2.1.4, python-dateutil 2.8.2
 
@@ -200,13 +229,16 @@ live-traffic-analytics/
 ├── requirements-dashboard.txt           # Python dependencies
 │
 ├── producer/
-│   └── traffic_dirty_producer.py       # Kafka event producer (70% clean, 30% dirty)
+│   ├── traffic_dirty_producer.py       # Kafka event producer (70% clean, 30% dirty)
+│   ├── reference_data.py               # Real Chennai road/zone reference data
+│   └── requirements.txt                # Producer dependencies
 │
 ├── apps/
 │   ├── traffic_bronze.py               # Bronze layer: raw data ingestion
 │   ├── traffic_silver.py               # Silver layer: validation/cleaning
 │   ├── traffic_gold.py                 # Gold layer: dimension/fact tables
-│   └── run_sql_analytics.py            # Analytics query execution
+│   ├── run_sql_analytics.py            # Analytics query execution
+│   └── reference_data.py               # Real Chennai road/zone reference data (Spark-side copy)
 │
 ├── dashboard/
 │   ├── dashboard.py                    # Dash web application (CORE)
@@ -218,17 +250,27 @@ live-traffic-analytics/
 ├── hive-conf/
 │   └── hive-site.xml                   # Hive configuration
 │
+├── tests/
+│   ├── test_producer.py                # 24 unit tests — event generation logic
+│   ├── test_silver_logic.py            # 22 unit tests — DQ/casting/dedup logic (local PySpark)
+│   └── requirements.txt                # Test dependencies
+│
 └── warehouse/                          # Data lake (generated by Spark)
     ├── traffic_bronze/                 # Raw events (Delta table)
     ├── traffic_silver/                 # Cleaned events (Delta table)
-    ├── dim_zone/                       # Zone dimension (Parquet)
-    ├── fact_traffic/                   # Traffic facts (Parquet)
+    ├── dim_zone/                       # Zone dimension (Delta table, real zone names/lat/lon)
+    ├── dim_road/                       # Road dimension (Delta table, real road names/speed limits)
+    ├── fact_traffic/                   # Traffic facts (Delta table)
     ├── analytics_exports/              # CSV exports
     │   ├── avg_speed_by_road/
     │   ├── high_risk_zone_analysis/
     │   ├── most_congested_zones/
     │   ├── peak_hour_traffic/
-    │   └── ... (15 total)
+    │   ├── mode_share_by_zone/
+    │   ├── directional_flow_by_hour/
+    │   ├── incident_summary/
+    │   ├── zone_geo_snapshot/
+    │   └── ... (20 total)
     └── chk/                            # Checkpoint directories
         ├── traffic_bronze/
         └── traffic_silver/
@@ -315,11 +357,7 @@ Open browser to http://localhost:8050
 ## Known Issues and Next Steps
 
 ### Silver Layer
-Current implementation uses Spark Structured Streaming with state management, which terminates prematurely. Recommended fix:
-- Convert to batch ETL with 30-second processing loop
-- Replace streaming with batch read/write cycle
-- Remove watermark and dropDuplicates operations
-- Implement deduplication logic within batch processing
+Fixed: converted from Structured Streaming (which relied on Bronze's stream staying open, but Bronze force-exits after 120s via `awaitAnyTermination(120)`) to a batch read/write loop. Dedup now happens via `dropDuplicates` plus an anti-join against existing Silver rows, since each cycle re-reads all of Bronze.
 
 ### Data Quality
 The producer intentionally generates 30% corrupted data to test data quality pipelines:
@@ -344,7 +382,7 @@ This is intentional for testing data cleaning logic.
 http://localhost:8080 - Monitor jobs, stages, and tasks
 
 ### Kafka UI
-http://localhost:8081 - View topics, partitions, and messages
+http://localhost:8090 - View topics, partitions, and messages
 
 ### Database Connections
 ```bash
@@ -353,6 +391,17 @@ psql -h localhost -p 5435 -U hive -d metastore
 
 # Dashboard DB (localhost:5436)
 psql -h localhost -p 5436 -U traffic -d trafficdb
+```
+
+## Testing
+
+Unit tests cover the pure event-generation logic in the producer and the
+DQ/casting/validation/dedup logic in the Silver layer (run against local
+PySpark, no cluster needed).
+
+```bash
+pip install -r tests/requirements.txt
+pytest tests/ -v
 ```
 
 ## Cleanup
