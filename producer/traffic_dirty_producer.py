@@ -1,36 +1,41 @@
-import os
-import sys
-from kafka import KafkaProducer
-from faker import Faker
-from collections import deque
 import json
+import os
 import random
 import time
+from collections import deque
 from datetime import datetime, timedelta
+from uuid import uuid4
+
 import pytz
 
-sys.path.insert(0, os.path.dirname(__file__))
-from reference_data import (  # noqa: E402
-    ROAD_IDS, ROAD_BY_ID, ZONE_IDS, ZONE_BY_ID,
-    VEHICLE_TYPES, VEHICLE_TYPE_WEIGHTS,
-    WEATHER, WEATHER_WEIGHTS,
+from apps.reference_data import (
     INCIDENT_TYPES,
+    ROAD_BY_ID,
+    ROAD_IDS,
+    ROAD_ZONES,
+    VEHICLE_TYPE_WEIGHTS,
+    VEHICLE_TYPES,
+    WEATHER,
+    WEATHER_WEIGHTS,
+    ZONE_BY_ID,
 )
-
-fake = Faker()
+from apps.reference_data import ZONE_IDS as ZONE_IDS
 
 IST = pytz.timezone("Asia/Kolkata")
 
-vehicle_cache = deque(maxlen=500)  # bounded so a long-running producer doesn't leak memory
+event_cache = deque(
+    maxlen=500
+)  # bounded so a long-running producer doesn't leak memory
 
 # Weighted so common real-world failure modes (sensor dropout, GPS noise) show
 # up far more often than rare ones (a fully corrupted payload), instead of
 # every corruption type being equally likely.
 DIRTY_TYPE_WEIGHTS = {
-    "null_speed": 0.22,
+    "missing_field": 0.06,
+    "null_speed": 0.16,
     "negative_speed": 0.08,
     "extreme_speed": 0.08,
-    "duplicate_vehicle": 0.15,
+    "duplicate_event": 0.15,
     "late_event": 0.15,
     "future_event": 0.10,
     "wrong_datatype": 0.10,
@@ -87,21 +92,22 @@ def generate_clean_event(event_dt: datetime = None):
 
     hour_ist = event_dt.astimezone(IST).hour
 
-    vid = fake.uuid4()
-    vehicle_cache.append(vid)
+    vid = str(uuid4())
 
     road_id = random.choice(ROAD_IDS)
     road = ROAD_BY_ID[road_id]
-    zone_id = random.choice(ZONE_IDS)
+    zone_id = ROAD_ZONES[road_id]
     zone = ZONE_BY_ID[zone_id]
     weather = _weighted_choice(WEATHER, WEATHER_WEIGHTS)
     incident = _incident_for_weather(weather)
 
     congestion = _diurnal_congestion_level(hour_ist)
+    if weather == "STORM" or (weather == "RAIN" and random.random() < 0.5):
+        congestion = min(5, congestion + 1)
     if incident != "NONE":
         congestion = min(5, congestion + random.choice([1, 2]))
 
-    # Speed derived from the road's real speed limit, pulled down by
+    # Speed derived from the road's model speed limit, pulled down by
     # congestion, plus a little sensor noise — not an independent random draw.
     congestion_drag = (congestion - 1) / 5.0  # 0.0 (free flow) .. 0.8 (gridlock)
     base_speed = road["speed_limit"] * (1 - 0.65 * congestion_drag)
@@ -112,6 +118,7 @@ def generate_clean_event(event_dt: datetime = None):
     lon = round(zone["lon"] + random.uniform(-0.01, 0.01), 6)
 
     return {
+        "event_id": str(uuid4()),
         "vehicle_id": vid,
         "vehicle_type": _weighted_choice(VEHICLE_TYPES, VEHICLE_TYPE_WEIGHTS),
         "road_id": road_id,
@@ -123,13 +130,15 @@ def generate_clean_event(event_dt: datetime = None):
         "incident_flag": incident,
         "lat": lat,
         "lon": lon,
-        "event_time": event_dt.isoformat()
+        "event_time": event_dt.isoformat(),
     }
 
 
 def generate_dirty_event(event_dt: datetime = None):
 
-    dirty_type = _weighted_choice(list(DIRTY_TYPE_WEIGHTS.keys()), list(DIRTY_TYPE_WEIGHTS.values()))
+    dirty_type = _weighted_choice(
+        list(DIRTY_TYPE_WEIGHTS.keys()), list(DIRTY_TYPE_WEIGHTS.values())
+    )
 
     base = generate_clean_event(event_dt)
 
@@ -142,8 +151,10 @@ def generate_dirty_event(event_dt: datetime = None):
     elif dirty_type == "extreme_speed":
         base["speed"] = 420
 
-    elif dirty_type == "duplicate_vehicle" and vehicle_cache:
-        base["vehicle_id"] = random.choice(vehicle_cache)
+    elif dirty_type == "duplicate_event" and event_cache:
+        return random.choice(event_cache).copy()
+    elif dirty_type == "missing_field":
+        del base["vehicle_id"]
 
     elif dirty_type == "late_event":
         ref = event_dt or datetime.now(pytz.utc)
@@ -152,9 +163,8 @@ def generate_dirty_event(event_dt: datetime = None):
         ).isoformat()
 
     elif dirty_type == "future_event":
-        ref = event_dt or datetime.now(pytz.utc)
         base["event_time"] = (
-            ref + timedelta(minutes=random.randint(5, 60))
+            datetime.now(pytz.utc) + timedelta(minutes=random.randint(5, 60))
         ).isoformat()
 
     elif dirty_type == "wrong_datatype":
@@ -169,67 +179,59 @@ def generate_dirty_event(event_dt: datetime = None):
     return base
 
 
-def generate_backfill_events(hours_back: int = 24, events_per_hour: int = 40):
-    """
-    Generates events spread evenly across the last `hours_back` hours so a
-    fresh demo run has a full diurnal pattern to show immediately, instead
-    of the dashboard only ever seeing whatever narrow hour window the live
-    producer happened to run during.
-    """
+def sample(event_dt=None, dirty_rate=0.3):
+    if random.random() < dirty_rate:
+        return generate_dirty_event(event_dt)
+    event = generate_clean_event(event_dt)
+    event_cache.append(event.copy())
+    return event
+
+
+def generate_backfill_events(hours_back=24, events_per_hour=40, dirty_rate=0.3):
     now = datetime.now(pytz.utc)
-    events = []
-    for h in range(hours_back):
-        hour_start = now - timedelta(hours=h)
+    for h in reversed(range(hours_back)):
         for _ in range(events_per_hour):
-            event_dt = hour_start - timedelta(minutes=random.randint(0, 59), seconds=random.randint(0, 59))
-            if random.random() < 0.7:
-                events.append(generate_clean_event(event_dt))
-            else:
-                events.append(generate_dirty_event(event_dt))
-    random.shuffle(events)
-    return events
+            yield sample(
+                now - timedelta(hours=h, seconds=random.randrange(3600)), dirty_rate
+            )
+
+
+def encode(event):
+    return (event if isinstance(event, str) else json.dumps(event)).encode()
 
 
 def run():
-    """Main producer loop — connects to Kafka and runs forever. Kept out of
-    module scope so this file can be imported (e.g. by tests) without
-    connecting to a broker or blocking.
+    from kafka import KafkaProducer
 
-    Set BACKFILL_HOURS (default 0) to seed historical events across the
-    last N hours before switching to the live loop, e.g.:
-        BACKFILL_HOURS=24 python traffic_dirty_producer.py
-    """
+    rate = float(os.getenv("EVENTS_PER_SECOND", "1"))
+    dirty = float(os.getenv("DIRTY_RATE", "0.3"))
+    if not 0 < rate <= 1000 or not 0 <= dirty <= 1:
+        raise ValueError("Check EVENTS_PER_SECOND and DIRTY_RATE")
+    topic = os.getenv("TRAFFIC_TOPIC", "traffic-topic")
     producer = KafkaProducer(
-        bootstrap_servers="localhost:29092",
-        value_serializer=lambda v: json.dumps(v).encode("utf-8")
+        api_version_auto_timeout_ms=15000,
+        bootstrap_servers="127.0.0.1:" + os.getenv("KAFKA_PORT", "29092"),
+        acks="all",
+        retries=5,
+        max_in_flight_requests_per_connection=1,
+        value_serializer=encode,
     )
-
-    backfill_hours = int(os.getenv("BACKFILL_HOURS", "0"))
-    if backfill_hours > 0:
-        print(f"Backfilling {backfill_hours}h of historical events...")
-        for event in generate_backfill_events(hours_back=backfill_hours):
-            if isinstance(event, str):
-                producer.send("traffic-topic", value={"raw": event})
-            else:
-                producer.send("traffic-topic", value=event)
-        producer.flush()
-        print("Backfill complete. Switching to live stream.")
-
-    while True:
-
-        if random.random() < 0.7:
-            event = generate_clean_event()
-        else:
-            event = generate_dirty_event()
-
-        if isinstance(event, str):
-            producer.send("traffic-topic", value={"raw": event})
-            print("CORRUPT EVENT SENT")
-        else:
-            producer.send("traffic-topic", value=event)
-            print(event)
-
-        time.sleep(random.uniform(0.5, 1.5))
+    try:
+        print(json.dumps(dict(action="publishing", topic=topic, rate=rate)), flush=True)
+        for event in generate_backfill_events(
+            int(os.getenv("BACKFILL_HOURS", "0")),
+            int(os.getenv("BACKFILL_PER_HOUR", "40")),
+            dirty,
+        ):
+            producer.send(topic, event).get(timeout=30)
+        while True:
+            start = time.monotonic()
+            producer.send(topic, sample(dirty_rate=dirty)).get(timeout=30)
+            time.sleep(max(0, 1 / rate - (time.monotonic() - start)))
+    except KeyboardInterrupt:
+        print(json.dumps(dict(action="stopped")))
+    finally:
+        producer.close(timeout=10)
 
 
 if __name__ == "__main__":

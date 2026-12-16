@@ -1,111 +1,123 @@
+"""Additive per-batch measures. Merge sums and counts before taking averages."""
+
+import json
 import os
-import sys
-from pyspark.sql import SparkSession
-from pyspark.sql.functions import *
+from collections import Counter
 
-sys.path.insert(0, os.path.dirname(__file__))
-from reference_data import ROADS, ZONES  # noqa: E402
+from apps.reference_data import ROAD_BY_ID
 
-# Spark Session Config
+MEASURES = ("count", "speed_sum", "congestion_sum", "violations", "inbound")
+DISTRIBUTIONS = ("vehicles", "incidents", "incident_congestion")
 
-spark = (
-    SparkSession.builder
-    .appName("TrafficGoldLayer")
-    .master("spark://spark-master:7077")
-    .config(
-        "spark.sql.extensions",
-        "io.delta.sql.DeltaSparkSessionExtension"
+
+def check_recovery(root, topic):
+    """Check the pinned Spark checkpoint and Delta log before reusing batch IDs."""
+    checkpoint = root / "checkpoint"
+    snapshot = root / "snapshot.json"
+    logs = sorted((root / "bronze" / "_delta_log").glob("[0-9]*.json"))
+    offsets = [
+        int(p.name) for p in (checkpoint / "offsets").glob("*") if p.name.isdigit()
+    ]
+    if not logs and not snapshot.exists():
+        return
+    if not logs or not offsets or not (checkpoint / "metadata").is_file():
+        raise RuntimeError(
+            "Incomplete Bronze/checkpoint pair. Restore the full data directory."
+        )
+    batch = max(offsets)
+    source = (checkpoint / "offsets" / str(batch)).read_text().splitlines()[-1]
+    if topic not in json.loads(source):
+        raise RuntimeError(
+            "Kafka topic differs from checkpoint. Use a separate DATA_DIR."
+        )
+    published = json.loads(snapshot.read_bytes())["batch"] if snapshot.exists() else -1
+    # Only the newest transaction may still be waiting for its snapshot and commit.
+    for log in logs[-2:]:
+        with log.open() as stream:
+            txn = next((a["txn"] for a in map(json.loads, stream) if "txn" in a), None)
+        if not txn:
+            continue
+        version = txn["version"]
+        pending = (
+            version == batch and not (checkpoint / "commits" / str(batch)).exists()
+        )
+        if (
+            version > batch
+            or published > batch
+            or (version > published and not pending)
+        ):
+            raise RuntimeError(
+                "Checkpoint, Bronze and snapshot disagree. Restore the full data directory."
+            )
+
+
+def bucket(row):
+    return {
+        **{k: row[k] for k in ("hour_start", "road_id", "city_zone", "weather")},
+        **dict.fromkeys(MEASURES, 0),
+        **{k: Counter() for k in DISTRIBUTIONS},
+    }
+
+
+def aggregate(events):
+    groups = {}
+    for e in events:
+        key = (e["hour_start"], e["road_id"], e["weather"])
+        if key not in groups:
+            groups[key] = bucket(e)
+        b = groups[key]
+        b["count"] += 1
+        b["speed_sum"] += e["speed"]
+        b["congestion_sum"] += e["congestion_level"]
+        b["violations"] += int(e["speed"] > ROAD_BY_ID[e["road_id"]]["speed_limit"])
+        b["inbound"] += int(e["direction"] == "INBOUND")
+        b["vehicles"][e["vehicle_type"]] += 1
+        b["incidents"][e["incident_flag"]] += 1
+        b["incident_congestion"][e["incident_flag"]] += e["congestion_level"]
+    for group in groups.values():
+        for key in DISTRIBUTIONS:
+            group[key] = dict(group[key])
+    return list(groups.values())
+
+
+def publish(path, batch, groups, valid, rejected, ingested, started, finished):
+    if path.exists():
+        previous = json.loads(path.read_bytes())
+    else:
+        # A missing file is normal only before the first nonempty batch completes.
+        # Check here too in case the snapshot disappeared while Spark was running.
+        check_recovery(path.parent, (valid or rejected)[0].get("topic"))
+        previous = {}
+    if batch <= previous.get("batch", -1):
+        return
+    merged = {}
+    for row in previous.get("groups", []) + groups:
+        key = (row["hour_start"], row["road_id"], row["weather"])
+        if key[0] < finished - 49 * 3600:
+            continue
+        if key not in merged:
+            merged[key] = bucket(row)
+        for name in MEASURES:
+            merged[key][name] += row[name]
+        for name in DISTRIBUTIONS:
+            merged[key][name].update(row[name])
+    reasons = Counter(previous.get("reasons", {}))
+    reasons.update(r["reason"] for r in rejected)
+    size = len(valid) + len(rejected)
+    snapshot = dict(
+        batch=batch,
+        groups=list(merged.values()),
+        reasons=reasons,
+        valid=previous.get("valid", 0) + len(valid),
+        late=previous.get("late", 0) + sum(r["late"] for r in valid + rejected),
+        ingested=ingested,
+        processed=finished,
+        duration=finished - started,
+        size=size,
+        throughput=size / (finished - previous["processed"])
+        if previous.get("processed", finished) < finished
+        else None,
     )
-    .config(
-        "spark.sql.catalog.spark_catalog",
-        "org.apache.spark.sql.delta.catalog.DeltaCatalog"
-    )
-    .getOrCreate()
-)
-
-spark.sparkContext.setLogLevel("WARN")
-
-# =========================
-# READ SILVER TABLE (BATCH)
-# =========================
-
-silver_df = (
-    spark.read
-    .format("delta")
-    .load("/opt/spark/warehouse/traffic_silver")
-)
-
-# =========================
-# DIMENSION ZONE
-# =========================
-# Built from the real Chennai zone reference data (name/type/lat/lon) rather
-# than inferring type from hardcoded zone-code string matches — this also
-# means a new zone just needs an entry in reference_data.py, not a new
-# `.when()` branch here.
-
-zone_ref_df = spark.createDataFrame(
-    [(z["id"], z["name"], z["zone_type"], z["lat"], z["lon"]) for z in ZONES],
-    ["city_zone", "zone_name", "zone_type", "zone_lat", "zone_lon"]
-)
-
-dim_zone = (
-    zone_ref_df
-    .withColumn(
-        "traffic_risk",
-        when(col("zone_type").isin("COMMERCIAL", "IT_CORRIDOR"), "HIGH")
-        .when(col("zone_type") == "INDUSTRIAL", "MEDIUM")
-        .otherwise("LOW")
-    )
-)
-
-dim_zone.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save("/opt/spark/warehouse/dim_zone")
-
-# =========================
-# DIMENSION ROAD
-# =========================
-
-road_ref_df = spark.createDataFrame(
-    [(r["id"], r["name"], r["road_type"], r["speed_limit"]) for r in ROADS],
-    ["road_id", "road_name", "road_type", "speed_limit"]
-)
-
-road_ref_df.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save("/opt/spark/warehouse/dim_road")
-
-# =========================
-# FACT TABLE
-# =========================
-
-fact_traffic = (
-    silver_df.select(
-        "vehicle_id",
-        "vehicle_type",
-        "road_id",
-        "city_zone",
-        "direction",
-        "speed_int",
-        "congestion_level",
-        "weather",
-        "incident_flag",
-        "lat",
-        "lon",
-        "event_ts",
-        "peak_flag",
-        "speed_band",
-        "hour",
-    )
-    .withColumn("date", to_date("event_ts"))
-    .withColumn("has_incident", when(col("incident_flag") != "NONE", 1).otherwise(0))
-)
-
-fact_traffic.write \
-    .format("delta") \
-    .mode("overwrite") \
-    .save("/opt/spark/warehouse/fact_traffic")
-
-print("Gold Layer Created Successfully")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(snapshot, separators=(",", ":")))
+    os.replace(tmp, path)

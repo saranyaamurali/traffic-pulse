@@ -1,61 +1,12 @@
-from pyspark.sql import SparkSession
+"""Optional exploratory SQL over the full lake. Never invoked by dashboard refreshes."""
 
-# ============================================
-# SPARK SESSION
-# ============================================
-
-spark = (
-    SparkSession.builder
-    .appName("TrafficSQLAnalytics")
-    .master("spark://spark-master:7077")
-    .config(
-        "spark.sql.extensions",
-        "io.delta.sql.DeltaSparkSessionExtension"
-    )
-    .config(
-        "spark.sql.catalog.spark_catalog",
-        "org.apache.spark.sql.delta.catalog.DeltaCatalog"
-    )
-    .getOrCreate()
-)
-
-spark.sparkContext.setLogLevel("WARN")
-
-# ============================================
-# LOAD GOLD TABLES
-# ============================================
-
-fact_df = spark.read.format("delta").load(
-    "/opt/spark/warehouse/fact_traffic"
-)
-
-dim_zone_df = spark.read.format("delta").load(
-    "/opt/spark/warehouse/dim_zone"
-)
-
-dim_road_df = spark.read.format("delta").load(
-    "/opt/spark/warehouse/dim_road"
-)
-
-# ============================================
-# REGISTER TEMP VIEWS
-# ============================================
-
-fact_df.createOrReplaceTempView("fact_traffic")
-dim_zone_df.createOrReplaceTempView("dim_zone")
-dim_road_df.createOrReplaceTempView("dim_road")
-
-# ============================================
-# QUERY DICTIONARY
-# ============================================
+from apps.traffic_bronze import ROOT, session
 
 queries = {
-
     "total_vehicles_processed": """
         SELECT COUNT(*) AS total_vehicles
         FROM fact_traffic
     """,
-
     "avg_speed_by_road": """
         SELECT
             f.road_id,
@@ -66,7 +17,6 @@ queries = {
         GROUP BY f.road_id, d.road_name
         ORDER BY avg_speed DESC
     """,
-
     "most_congested_zones": """
         SELECT
             f.city_zone,
@@ -77,7 +27,6 @@ queries = {
         GROUP BY f.city_zone, z.zone_name
         ORDER BY avg_congestion DESC
     """,
-
     "vehicle_count_by_zone": """
         SELECT
             city_zone,
@@ -86,7 +35,6 @@ queries = {
         GROUP BY city_zone
         ORDER BY vehicle_count DESC
     """,
-
     "peak_hour_traffic": """
         SELECT
             peak_flag,
@@ -95,7 +43,6 @@ queries = {
         GROUP BY peak_flag
         ORDER BY peak_flag
     """,
-
     "traffic_distribution_by_weather": """
         SELECT
             weather,
@@ -104,7 +51,6 @@ queries = {
         GROUP BY weather
         ORDER BY traffic_events DESC
     """,
-
     "avg_speed_by_weather": """
         SELECT
             weather,
@@ -113,7 +59,6 @@ queries = {
         GROUP BY weather
         ORDER BY avg_speed DESC
     """,
-
     "road_type_analysis": """
         SELECT
             d.road_type,
@@ -124,7 +69,6 @@ queries = {
         ON f.road_id = d.road_id
         GROUP BY d.road_type
     """,
-
     "high_risk_zone_analysis": """
         SELECT
             z.traffic_risk,
@@ -135,7 +79,6 @@ queries = {
         ON f.city_zone = z.city_zone
         GROUP BY z.traffic_risk
     """,
-
     "speed_band_distribution": """
         SELECT
             speed_band,
@@ -144,7 +87,6 @@ queries = {
         GROUP BY speed_band
         ORDER BY total_vehicles DESC
     """,
-
     "hourly_traffic_analysis": """
         SELECT
             hour,
@@ -153,7 +95,6 @@ queries = {
         GROUP BY hour
         ORDER BY hour
     """,
-
     "top_busy_roads": """
         SELECT
             road_id,
@@ -163,7 +104,6 @@ queries = {
         ORDER BY traffic_volume DESC
         LIMIT 5
     """,
-
     "speed_limit_violations": """
         SELECT
             f.road_id,
@@ -176,7 +116,6 @@ queries = {
         GROUP BY f.road_id, d.speed_limit
         ORDER BY violations DESC
     """,
-
     "weather_vs_congestion": """
         SELECT
             weather,
@@ -185,7 +124,6 @@ queries = {
         GROUP BY weather
         ORDER BY avg_congestion DESC
     """,
-
     "zone_category_analysis": """
         SELECT
             z.zone_type,
@@ -197,7 +135,6 @@ queries = {
         GROUP BY z.zone_type
         ORDER BY traffic_volume DESC
     """,
-
     "congestion_trend_by_hour": """
         WITH hourly AS (
             SELECT
@@ -220,7 +157,6 @@ queries = {
         FROM hourly
         ORDER BY hour
     """,
-
     "mode_share_by_zone": """
         SELECT
             f.city_zone,
@@ -232,7 +168,6 @@ queries = {
         GROUP BY f.city_zone, z.zone_name, f.vehicle_type
         ORDER BY f.city_zone, vehicle_count DESC
     """,
-
     "directional_flow_by_hour": """
         SELECT
             hour,
@@ -242,7 +177,6 @@ queries = {
         GROUP BY hour, direction
         ORDER BY hour, direction
     """,
-
     "incident_summary": """
         SELECT
             f.city_zone,
@@ -256,7 +190,6 @@ queries = {
         GROUP BY f.city_zone, z.zone_name, f.incident_flag
         ORDER BY incident_count DESC
     """,
-
     "zone_geo_snapshot": """
         SELECT
             f.city_zone,
@@ -268,26 +201,25 @@ queries = {
         FROM fact_traffic f
         JOIN dim_zone z ON f.city_zone = z.city_zone
         GROUP BY f.city_zone, z.zone_name, z.zone_lat, z.zone_lon
-    """
+    """,
 }
 
-# ============================================
-# RUN & EXPORT QUERIES
-# ============================================
 
-for name, query in queries.items():
-
-    print(f"\nRunning Query: {name}")
-
-    result = spark.sql(query)
-
-    result.show()
-
-    result.coalesce(1).write.mode("overwrite").option(
-        "header",
-        True
-    ).csv(
-        f"/opt/spark/warehouse/analytics_exports/{name}"
-    )
-
-print("\nAll analytics exported successfully!")
+if __name__ == "__main__":
+    spark = session()
+    for name, projection in {
+        "dim_zone": """id city_zone, name zone_name, lat zone_lat, lon zone_lon, zone_type,
+          case when zone_type in ('COMMERCIAL','IT_CORRIDOR') then 'HIGH'
+          when zone_type='INDUSTRIAL' then 'MEDIUM' else 'LOW' end traffic_risk""",
+        "dim_road": "id road_id, name road_name, road_type, speed_limit",
+        "fact_traffic": "*, speed speed_int",
+    }.items():
+        spark.read.format("delta").load(str(ROOT / name)).createOrReplaceTempView(
+            "source_table"
+        )
+        spark.sql(
+            "SELECT " + projection + " FROM source_table"
+        ).createOrReplaceTempView(name)
+    for name, query in queries.items():
+        print(name)
+        spark.sql(query).show()
